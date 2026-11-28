@@ -1,0 +1,188 @@
+name: macOS Metal TurboQuant 0.6B Benchmark (Reuse Model, Wipe KV)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  benchmark:
+    runs-on: macos-latest # Apple M1 (3 cores, 7 GB Unified RAM)
+    steps:
+      - name: Boost macOS GPU Wired Memory Limit & Check Hardware
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          system_profiler SPHardwareDataType | grep -E "Chip|Memory"
+          sudo sysctl iogpu.wired_limit_mb=5800 || true
+
+      - name: Install Build Dependencies
+        run: |
+          brew install cmake ninja
+
+      - name: Build llama-cpp-turboquant Server with Native Metal
+        run: |
+          git clone --depth 1 https://github.com
+          cd llama-cpp-turboquant
+          cmake -B build -G Ninja \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target llama-server -j$(sysctl -n hw.ncpu)
+
+      - name: Download Qwen3-0.6B (Unquantized F16 & 8-Bit Q8_0)
+        run: |
+          mkdir -p models
+          curl -L -o models/qwen3-0.6b-f16.gguf \
+            "https://huggingface.co"
+          curl -L -o models/qwen3-0.6b-q8_0.gguf \
+            "https://huggingface.co"
+
+      - name: Run Reusable-Model / Cleared-KV Benchmark & Print Live Results
+        run: |
+          python3 -u - << 'EOF'
+          import subprocess, time, urllib.request, urllib.error, json, re, os, signal
+
+          SERVER_BIN = "./llama-cpp-turboquant/build/bin/llama-server"
+          PORT = 8080
+          BASE_URL = f"http://127.0.0.1:{PORT}"
+
+          MODELS = [
+              ("Unquantized (F16)", "models/qwen3-0.6b-f16.gguf"),
+              ("8-Bit Quant (Q8_0)", "models/qwen3-0.6b-q8_0.gguf"),
+          ]
+          CONTEXTS =
+          GEN_TOKENS = 128
+
+          def get_ram_stats():
+              out = subprocess.check_output(["vm_stat"], text=True)
+              page_size = int(re.search(r"page size of (\d+) bytes", out).group(1))
+              pages = {}
+              for line in out.splitlines():
+                  if ":" in line:
+                      k, v = line.split(":", 1)
+                      v = v.strip().rstrip(".")
+                      if v.isdigit():
+                          pages[k.strip()] = int(v)
+              free_mb = ((pages.get("Pages free", 0) + pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)) * page_size) / (1024**2)
+              wired_mb = (pages.get("Pages wired down", 0) * page_size) / (1024**2)
+              return free_mb, wired_mb
+
+          def clear_non_reusable_memory():
+              # 1. Erase slot 0 KV cache & prompt state inside llama-server (keeps model weights intact)
+              try:
+                  req = urllib.request.Request(f"{BASE_URL}/slots/0?action=erase", method="POST")
+                  urllib.request.urlopen(req, timeout=5)
+              except Exception:
+                  pass
+              # 2. Purge inactive/non-wired macOS disk & page cache without touching wired Metal weights
+              subprocess.run(["sudo", "purge"], check=False)
+              time.sleep(1.5)
+
+          def wait_for_server(proc, timeout=60):
+              deadline = time.time() + timeout
+              while time.time() < deadline:
+                  if proc.poll() is not None:
+                      return False
+                  try:
+                      with urllib.request.urlopen(f"{BASE_URL}/health", timeout=1) as r:
+                          if r.status == 200:
+                              return True
+                  except Exception:
+                      time.sleep(0.5)
+              return False
+
+          def stop_server(proc):
+              if proc and proc.poll() is None:
+                  proc.send_signal(signal.SIGTERM)
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+              subprocess.run(["sudo", "purge"], check=False)
+              time.sleep(2)
+
+          for model_label, model_path in MODELS:
+              print(f"\n=========================================================================================================", flush=True)
+              print(f" LOADING & KEEPING REUSABLE MODEL IN METAL RAM: {model_label}", flush=True)
+              print(f"=========================================================================================================", flush=True)
+
+              free_init, wired_init = get_ram_stats()
+
+              # Start server once with max context 16384; weights stay loaded & reused for all tests
+              server_cmd = [
+                  SERVER_BIN,
+                  "-m", model_path,
+                  "--port", str(PORT),
+                  "-c", "16384",
+                  "-np", "1",              # Single slot so 100% of KV buffer belongs to active test
+                  "-ngl", "99",            # Full Metal GPU offload
+                  "-fa", "1",              # Metal Flash Attention
+                  "-ctk", "q8_0",          # 8-bit Keys
+                  "-ctv", "turbo3",        # 3-bit TurboQuant Values
+                  "--slots"                # Enable /slots/0?action=erase endpoint
+              ]
+
+              server_proc = subprocess.Popen(server_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if not wait_for_server(server_proc):
+                  print(f"[FATAL] Server failed to start or OOM'd while loading {model_label}", flush=True)
+                  stop_server(server_proc)
+                  continue
+
+              free_loaded, wired_loaded = get_ram_stats()
+              print(f" Model Loaded -> Reusable Wired/Model Delta: +{max(0, wired_loaded - wired_init):.0f} MB | Free RAM Remaining: {free_loaded:.0f} MB\n", flush=True)
+
+              header = f"{'Context':<8} | {'Status':<10} | {'Prefill (tok/s)':<16} | {'Decode (tok/s)':<15} | {'Free RAM After':<15} | {'What Happened'}"
+              print(header, flush=True)
+              print("-" * 115, flush=True)
+
+              for ctx in CONTEXTS:
+                  # Wipe non-reusable KV cache & OS page buffers before this context test
+                  clear_non_reusable_memory()
+
+                  if server_proc.poll() is not None:
+                      free_now, _ = get_ram_stats()
+                      print(f"{ctx:<8} | {'OOM/DEAD':<10} | {'-':<16} | {'-':<15} | {free_now:>11.0f} MB | Server already killed by macOS OOM earlier", flush=True)
+                      continue
+
+                  # Generate exact target context length using deterministic filler text (~1 token per word/chunk)
+                  prompt_text = ("The quick brown fox jumps over the lazy dog. " * (ctx // 8))[:ctx * 4]
+                  payload = json.dumps({
+                      "prompt": prompt_text,
+                      "n_predict": GEN_TOKENS,
+                      "temperature": 0.0,
+                      "cache_prompt": False,  # Do NOT reuse KV state from previous test
+                      "id_slot": 0
+                  }).encode("utf-8")
+
+                  req = urllib.request.Request(
+                      f"{BASE_URL}/completion",
+                      data=payload,
+                      headers={"Content-Type": "application/json"},
+                      method="POST"
+                  )
+
+                  try:
+                      with urllib.request.urlopen(req, timeout=180) as resp:
+                          data = json.loads(resp.read().decode("utf-8"))
+                          timings = data.get("timings", {})
+                          pp_tps = timings.get("prompt_per_second", 0.0)
+                          tg_tps = timings.get("predicted_per_second", 0.0)
+                          actual_prompt_tokens = timings.get("prompt_n", ctx)
+
+                          # Immediately wipe non-reusable KV cache after test and measure clean free RAM
+                          clear_non_reusable_memory()
+                          free_after, _ = get_ram_stats()
+
+                          detail = f"Reused weights, processed {actual_prompt_tokens} toks, wiped KV cache cleanly"
+                          print(f"{ctx:<8} | {'OK':<10} | {pp_tps:>12.1f} t/s | {tg_tps:>11.1f} t/s | {free_after:>11.0f} MB | {detail}", flush=True)
+
+                  except (urllib.error.URLError, ConnectionResetError, TimeoutError) as e:
+                      free_after, _ = get_ram_stats()
+                      if server_proc.poll() is not None:
+                          detail = f"macOS Jetsam killed llama-server (OOM exit code {server_proc.returncode})"
+                          status = "OOM/KILL"
+                      else:
+                          detail = f"Request timed out or swapped heavily ({type(e).__name__})"
+                          status = "SWAP/ERR"
+                      print(f"{ctx:<8} | {status:<10} | {'-':<16} | {'-':<15} | {free_after:>11.0f} MB | {detail}", flush=True)
+
+              stop_server(server_proc)
+          EOF
