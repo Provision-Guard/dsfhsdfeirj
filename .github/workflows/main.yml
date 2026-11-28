@@ -1,104 +1,165 @@
-name: macOS Metal TurboQuant 0.6B Benchmark
+name: Multi-Runner TurboQuant Unquantized F16 Benchmark + Artifacts
 
 on:
   workflow_dispatch:
 
+env:
+  REPO_URL: "https://github.com/TheTom/llama-cpp-turboquant.git"
+  MODEL_URL: "https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-f16.gguf"
+
 jobs:
   benchmark:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "macOS Apple Silicon (M1 Virtual, 3 Cores, 7GB)"
+            os: macos-latest
+            arch_id: macos-arm64
+            cmake_flags: "-DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_NATIVE=ON"
+            threads: 3
+          - name: "Ubuntu Arm64 (Cobalt 100 Neoverse-N2, 4 Phys Cores, 16GB)"
+            os: ubuntu-24.04-arm
+            arch_id: linux-arm64
+            cmake_flags: "-DGGML_NATIVE=ON -DGGML_OPENMP=ON -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS"
+            threads: 4
+          - name: "Ubuntu x86_64 (EPYC/Xeon, 2 Phys Cores / 4 vCPU, 16GB)"
+            os: ubuntu-latest
+            arch_id: linux-x64
+            cmake_flags: "-DGGML_NATIVE=ON -DGGML_OPENMP=ON -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS"
+            threads: 2
+          - name: "Windows x86_64 (2 Phys Cores / 4 vCPU, 16GB)"
+            os: windows-latest
+            arch_id: win-x64
+            cmake_flags: "-DGGML_NATIVE=ON -DGGML_OPENMP=ON"
+            threads: 2
+          - name: "Windows 11 Arm64 (Cobalt 100, 4 Phys Cores, 16GB)"
+            os: windows-11-arm
+            arch_id: win-arm64
+            cmake_flags: "-DGGML_NATIVE=ON"
+            threads: 4
+
+    runs-on: ${{ matrix.os }}
+
     steps:
-      - name: 1. Print Full macOS Hardware, Chip, RAM & Storage Specs
+      - name: 1. Print & Save Hardware, CPU Instruction Sets, RAM & Disk Specs
+        shell: bash
         run: |
-          echo "==================== SYSTEM & CHIP ===================="
-          system_profiler SPHardwareDataType
-          sysctl -n machdep.cpu.brand_string
-          echo "Physical Cores: $(sysctl -n hw.physicalcpu) | Logical Cores: $(sysctl -n hw.ncpu)"
-          echo ""
-          echo "==================== GPU & METAL ======================"
-          system_profiler SPDisplaysDataType
-          echo ""
-          echo "==================== DISK STORAGE ====================="
-          df -h /
-          echo ""
-          echo "==================== INITIAL MEMORY ==================="
-          vm_stat
-          # Raise Metal GPU wired memory limit from ~4.5GB default to 5.8GB on 7GB runner
-          sudo sysctl iogpu.wired_limit_mb=5800 || true
-
-      - name: 2. Check Pre-installed Tools & Build Native Metal llama-server Only If Missing
-        run: |
-          for tool in cmake ninja; do
-            if command -v "$tool" >/dev/null 2>&1; then
-              echo "[OK] $tool is pre-installed at $(command -v $tool)"
+          mkdir -p artifacts
+          {
+            echo "==================== RUNNER: ${{ matrix.name }} ===================="
+            if [[ "$RUNNER_OS" == "macOS" ]]; then
+              sysctl -n machdep.cpu.brand_string
+              echo "Physical Cores: $(sysctl -n hw.physicalcpu) | Logical Cores: $(sysctl -n hw.ncpu)"
+              echo "RAM: $(sysctl -n hw.memsize | awk '{printf "%.2f GB\n", $1/1024/1024/1024}')"
+              df -h /
+            elif [[ "$RUNNER_OS" == "Linux" ]]; then
+              lscpu | grep -E "Model name|Architecture|CPU\(s\)|Thread|Core|Flags" || true
+              free -h
+              df -h /
             else
-              echo "[INSTALL] Installing $tool..."
-              brew install "$tool"
+              powershell -Command "Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors; Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory; Get-PSDrive C"
             fi
-          done
+          } | tee artifacts/system-specs-${{ matrix.arch_id }}.txt
 
-          if [ -x "./llama-cpp-turboquant/build/bin/llama-server" ]; then
-            echo "[OK] llama-server already built, reusing!"
-          else
-            git clone --depth 1 https://github.com/TheTom/llama-cpp-turboquant.git
-            cd llama-cpp-turboquant
-            cmake -B build -G Ninja \
-              -DGGML_METAL=ON \
-              -DGGML_METAL_EMBED_LIBRARY=ON \
-              -DCMAKE_BUILD_TYPE=Release
-            cmake --build build --target llama-server -j$(sysctl -n hw.ncpu)
+      - name: 2. Restore or Cache Compiled Binary & Unquantized F16 Model
+        id: cache-build
+        uses: actions/cache@v4
+        with:
+          path: |
+            llama-cpp-turboquant/build/bin
+            models/qwen3-0.6b-f16.gguf
+          key: ${{ matrix.arch_id }}-turboquant-f16-v2
+
+      - name: 3. Install Build Dependencies & Compile Native Optimized Binary (If Not Cached)
+        if: steps.cache-build.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            brew install cmake ninja
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update -y
+            sudo apt-get install -y build-essential cmake ninja-build libopenblas-dev libomp-dev
           fi
 
-      - name: 3. Download Qwen3-0.6B Models (F16 Unquantized & Q8_0 8-Bit)
+          git clone --depth 1 "$REPO_URL" llama-cpp-turboquant
+          cd llama-cpp-turboquant
+
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cmake -B build ${{ matrix.cmake_flags }} -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --target llama-server --config Release -j $NUMBER_OF_PROCESSORS
+            mkdir -p build/bin
+            cp build/bin/Release/* build/bin/ 2>/dev/null || cp build/Release/* build/bin/ 2>/dev/null || true
+          else
+            cmake -B build -G Ninja ${{ matrix.cmake_flags }} -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --target llama-server -j $(nproc 2>/dev/null || sysctl -n hw.ncpu)
+          fi
+
+      - name: 4. Download Unquantized F16 Model (If Not Cached)
+        if: steps.cache-build.outputs.cache-hit != 'true'
+        shell: bash
         run: |
           mkdir -p models
-          if [ ! -f "models/qwen3-0.6b-f16.gguf" ]; then
-            curl -L -o models/qwen3-0.6b-f16.gguf https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-f16.gguf
-          fi
-          if [ ! -f "models/qwen3-0.6b-q8_0.gguf" ]; then
-            curl -L -o models/qwen3-0.6b-q8_0.gguf https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-q8_0.gguf
-          fi
+          curl -L -o models/qwen3-0.6b-f16.gguf "$MODEL_URL"
           ls -lh models/
-
-      - name: 4. Run Optimized Benchmark (One Model at a Time, Reusable Weights, Cleared KV)
+      - name: 5. Run Optimized Unquantized F16 Benchmark (2k to 16k, Reusable Weights, Cleared KV)
+        shell: bash
         run: |
           python3 -u - << 'EOF'
-          import subprocess, time, urllib.request, urllib.error, json, re, os, signal
+          import subprocess, time, urllib.request, urllib.error, json, re, os, platform
 
-          SERVER_BIN = "./llama-cpp-turboquant/build/bin/llama-server"
+          IS_WIN = platform.system() == "Windows"
+          IS_MAC = platform.system() == "Darwin"
+          SERVER_BIN = "./llama-cpp-turboquant/build/bin/llama-server.exe" if IS_WIN else "./llama-cpp-turboquant/build/bin/llama-server"
           PORT = 8080
           BASE_URL = f"http://127.0.0.1:{PORT}"
-
-          MODELS = [
-              ("Unquantized (F16)", "models/qwen3-0.6b-f16.gguf"),
-              ("8-Bit Quant (Q8_0)", "models/qwen3-0.6b-q8_0.gguf"),
-          ]
+          THREADS = int(os.environ.get("THREADS", "3"))
+          ARCH_ID = os.environ.get("ARCH_ID", "unknown")
+          RUNNER_NAME = os.environ.get("RUNNER_NAME", ARCH_ID)
+          MODEL_PATH = "models/qwen3-0.6b-f16.gguf"
           CONTEXTS = [2048, 4096, 8192, 12288, 16384]
           GEN_TOKENS = 128
 
-          def get_ram_stats():
-              out = subprocess.check_output(["vm_stat"], text=True)
-              page_size = int(re.search(r"page size of (\d+) bytes", out).group(1))
-              pages = {}
-              for line in out.splitlines():
-                  if ":" in line:
-                      k, v = line.split(":", 1)
-                      v = v.strip().rstrip(".")
-                      if v.isdigit():
-                          pages[k.strip()] = int(v)
-              free_mb = ((pages.get("Pages free", 0) + pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)) * page_size) / (1024**2)
-              wired_mb = (pages.get("Pages wired down", 0) * page_size) / (1024**2)
-              return free_mb, wired_mb
+          report_lines = []
+          json_records = []
+
+          def log(msg=""):
+              print(msg, flush=True)
+              report_lines.append(msg)
+
+          def get_free_ram_mb():
+              if IS_MAC:
+                  out = subprocess.check_output(["vm_stat"], text=True)
+                  page_size = int(re.search(r"page size of (\d+) bytes", out).group(1))
+                  pages = {}
+                  for line in out.splitlines():
+                      if ":" in line:
+                          k, v = line.split(":", 1)
+                          v = v.strip().rstrip(".")
+                          if v.isdigit():
+                              pages[k.strip()] = int(v)
+                  return ((pages.get("Pages free", 0) + pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)) * page_size) / (1024**2)
+              elif IS_WIN:
+                  out = subprocess.check_output(["powershell", "-Command", "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"], text=True).strip()
+                  return float(out) / 1024.0
+              else:
+                  with open("/proc/meminfo") as f:
+                      for line in f:
+                          if line.startswith("MemAvailable:"):
+                              return float(line.split()[1]) / 1024.0
+              return 0.0
 
           def clear_non_reusable_memory():
-              # Wipe slot 0 KV cache & prompt state inside llama-server (keeps reusable model weights intact)
               try:
                   req = urllib.request.Request(f"{BASE_URL}/slots/0?action=erase", method="POST")
                   urllib.request.urlopen(req, timeout=5)
               except Exception:
                   pass
-              # Purge non-wired macOS disk & inactive memory buffers
-              subprocess.run(["sudo", "purge"], check=False)
-              time.sleep(1.5)
+              if IS_MAC:
+                  subprocess.run(["sudo", "purge"], check=False)
+              elif not IS_WIN:
+                  subprocess.run(["sudo", "sh", "-c", "sync; echo 1 > /proc/sys/vm/drop_caches"], check=False)
+              time.sleep(1.0)
 
           def wait_for_server(proc, timeout=60):
               deadline = time.time() + timeout
@@ -110,107 +171,128 @@ jobs:
                           if r.status == 200:
                               return True
                   except Exception:
-                      time.sleep(0.5)
+                      time.sleep(0.3)
               return False
 
-          def stop_server(proc):
-              if proc and proc.poll() is None:
-                  proc.send_signal(signal.SIGTERM)
-                  try:
-                      proc.wait(timeout=10)
-                  except subprocess.TimeoutExpired:
-                      proc.kill()
-              subprocess.run(["sudo", "purge"], check=False)
-              time.sleep(2)
+          log("=========================================================================================================")
+          log(f" RUNNER: {RUNNER_NAME} | UNQUANTIZED F16 MODEL | THREADS={THREADS} (KEEPING WEIGHTS REUSABLE)")
+          log("=========================================================================================================")
 
-          for model_label, model_path in MODELS:
-              print(f"\n=========================================================================================================", flush=True)
-              print(f" LOADING ONE MODEL AT A TIME (KEEPING WEIGHTS REUSABLE): {model_label}", flush=True)
-              print(f"=========================================================================================================", flush=True)
+          free_before_load = get_free_ram_mb()
 
-              free_init, wired_init = get_ram_stats()
+          env = os.environ.copy()
+          env["OMP_NUM_THREADS"] = str(THREADS)
+          env["OMP_PROC_BIND"] = "true"
+          env["OMP_PLACES"] = "cores"
 
-              env = os.environ.copy()
-              env["GGML_METAL_FUSION"] = "1"
+          server_cmd = [
+              SERVER_BIN,
+              "-m", MODEL_PATH,
+              "--port", str(PORT),
+              "-c", "16384",
+              "-np", "1",
+              "-t", str(THREADS),
+              "-tb", str(THREADS),
+              "-ngl", "0",
+              "-fa", "1",
+              "-cb",
+              "-b", "1024",
+              "-ub", "512",
+              "-ctk", "q8_0",
+              "-ctv", "turbo3",
+              "--slots"
+          ]
 
-              server_cmd = [
-                  SERVER_BIN,
-                  "-m", model_path,
-                  "--port", str(PORT),
-                  "-c", "16384",
-                  "-np", "1",              # Single slot so 100% of KV buffer belongs to active test
-                  "-ngl", "99",            # Full Metal GPU offload
-                  "-fa", "1",              # Metal Flash Attention (enables sparse V dequantization)
-                  "-cb",                   # Continuous batching optimization
-                  "-b", "2048",            # Large logical batch size for faster Metal prefill
-                  "-ub", "512",            # Optimal Metal micro-batch size
-                  "-ctk", "q8_0",          # 8-bit Keys
-                  "-ctv", "turbo3",        # 3-bit TurboQuant Values (36% KV size)
-                  "--slots"                # Enable /slots/0?action=erase endpoint
-              ]
+          server_proc = subprocess.Popen(server_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          if not wait_for_server(server_proc):
+              log("[FATAL] Server failed to start or OOM'd while loading unquantized F16 model!")
+              with open(f"artifacts/benchmark-{ARCH_ID}.txt", "w") as f:
+                  f.write("\n".join(report_lines) + "\n")
+              exit(0)
 
-              server_proc = subprocess.Popen(server_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              if not wait_for_server(server_proc):
-                  print(f"[FATAL] Server failed to start or OOM'd while loading {model_label}", flush=True)
-                  stop_server(server_proc)
+          free_after_load = get_free_ram_mb()
+          log(f" F16 Model Loaded -> RAM Consumed: ~{max(0, free_before_load - free_after_load):.0f} MB | Free RAM Remaining: {free_after_load:.0f} MB\n")
+
+          header = f"{'Context':<8} | {'Status':<10} | {'Prefill (tok/s)':<16} | {'Decode (tok/s)':<15} | {'Free RAM After':<15} | {'What Happened'}"
+          log(header)
+          log("-" * 115)
+
+          for ctx in CONTEXTS:
+              clear_non_reusable_memory()
+
+              if server_proc.poll() is not None:
+                  free_now = get_free_ram_mb()
+                  log(f"{ctx:<8} | {'OOM/DEAD':<10} | {'-':<16} | {'-':<15} | {free_now:>11.0f} MB | Server already killed by OS OOM earlier")
+                  json_records.append({"runner": RUNNER_NAME, "arch": ARCH_ID, "context": ctx, "status": "OOM/DEAD", "prefill_tps": None, "decode_tps": None, "free_ram_mb": round(free_now, 1)})
                   continue
 
-              free_loaded, wired_loaded = get_ram_stats()
-              print(f" Model Loaded -> Reusable Wired Delta: +{max(0, wired_loaded - wired_init):.0f} MB | Free RAM Remaining: {free_loaded:.0f} MB\n", flush=True)
+              prompt_text = ("The quick brown fox jumps over the lazy dog. " * (ctx // 8))[:ctx * 4]
+              payload = json.dumps({
+                  "prompt": prompt_text,
+                  "n_predict": GEN_TOKENS,
+                  "temperature": 0.0,
+                  "cache_prompt": False,
+                  "id_slot": 0
+              }).encode("utf-8")
 
-              header = f"{'Context':<8} | {'Status':<10} | {'Prefill (tok/s)':<16} | {'Decode (tok/s)':<15} | {'Free RAM After':<15} | {'What Happened'}"
-              print(header, flush=True)
-              print("-" * 115, flush=True)
+              req = urllib.request.Request(
+                  f"{BASE_URL}/completion",
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST"
+              )
 
-              for ctx in CONTEXTS:
-                  # Wipe non-reusable KV cache & OS page buffers before running this context test
-                  clear_non_reusable_memory()
+              try:
+                  with urllib.request.urlopen(req, timeout=240) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                      timings = data.get("timings", {})
+                      pp_tps = timings.get("prompt_per_second", 0.0)
+                      tg_tps = timings.get("predicted_per_second", 0.0)
+                      actual_prompt_tokens = timings.get("prompt_n", ctx)
 
+                      clear_non_reusable_memory()
+                      free_after = get_free_ram_mb()
+
+                      detail = f"Reused F16 weights, processed {actual_prompt_tokens} toks, wiped KV cache"
+                      log(f"{ctx:<8} | {'OK':<10} | {pp_tps:>12.1f} t/s | {tg_tps:>11.1f} t/s | {free_after:>11.0f} MB | {detail}")
+                      json_records.append({"runner": RUNNER_NAME, "arch": ARCH_ID, "context": ctx, "status": "OK", "prefill_tps": round(pp_tps, 2), "decode_tps": round(tg_tps, 2), "free_ram_mb": round(free_after, 1)})
+
+              except (urllib.error.URLError, ConnectionResetError, TimeoutError) as e:
+                  free_after = get_free_ram_mb()
                   if server_proc.poll() is not None:
-                      free_now, _ = get_ram_stats()
-                      print(f"{ctx:<8} | {'OOM/DEAD':<10} | {'-':<16} | {'-':<15} | {free_now:>11.0f} MB | Server already killed by macOS OOM earlier", flush=True)
-                      continue
+                      detail = f"OS OOM killer terminated llama-server (exit code {server_proc.returncode})"
+                      status = "OOM/KILL"
+                  else:
+                      detail = f"Request timed out or swapped heavily ({type(e).__name__})"
+                      status = "SWAP/ERR"
+                  log(f"{ctx:<8} | {status:<10} | {'-':<16} | {'-':<15} | {free_after:>11.0f} MB | {detail}")
+                  json_records.append({"runner": RUNNER_NAME, "arch": ARCH_ID, "context": ctx, "status": status, "prefill_tps": None, "decode_tps": None, "free_ram_mb": round(free_after, 1)})
 
-                  prompt_text = ("The quick brown fox jumps over the lazy dog. " * (ctx // 8))[:ctx * 4]
-                  payload = json.dumps({
-                      "prompt": prompt_text,
-                      "n_predict": GEN_TOKENS,
-                      "temperature": 0.0,
-                      "cache_prompt": False,  # Do NOT reuse KV state from previous context test
-                      "id_slot": 0
-                  }).encode("utf-8")
+          if server_proc.poll() is None:
+              server_proc.terminate()
 
-                  req = urllib.request.Request(
-                      f"{BASE_URL}/completion",
-                      data=payload,
-                      headers={"Content-Type": "application/json"},
-                      method="POST"
-                  )
+          with open(f"artifacts/benchmark-{ARCH_ID}.txt", "w") as f:
+              f.write("\n".join(report_lines) + "\n")
+          with open(f"artifacts/benchmark-{ARCH_ID}.json", "w") as f:
+              json.dump(json_records, f, indent=2)
+          EOF
+        env:
+          THREADS: ${{ matrix.threads }}
+          ARCH_ID: ${{ matrix.arch_id }}
+          RUNNER_NAME: ${{ matrix.name }}
 
-                  try:
-                      with urllib.request.urlopen(req, timeout=180) as resp:
-                          data = json.loads(resp.read().decode("utf-8"))
-                          timings = data.get("timings", {})
-                          pp_tps = timings.get("prompt_per_second", 0.0)
-                          tg_tps = timings.get("predicted_per_second", 0.0)
-                          actual_prompt_tokens = timings.get("prompt_n", ctx)
+      - name: 6. Package Compiled Binaries & Upload All Artifacts
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p artifacts/bin
+          cp -r llama-cpp-turboquant/build/bin/* artifacts/bin/ 2>/dev/null || true
+          ls -lh artifacts/ artifacts/bin/ || true
 
-                          # Immediately wipe non-reusable KV cache after test and measure clean free RAM
-                          clear_non_reusable_memory()
-                          free_after, _ = get_ram_stats()
-
-                          detail = f"Reused weights, processed {actual_prompt_tokens} toks, wiped KV cache cleanly"
-                          print(f"{ctx:<8} | {'OK':<10} | {pp_tps:>12.1f} t/s | {tg_tps:>11.1f} t/s | {free_after:>11.0f} MB | {detail}", flush=True)
-
-                  except (urllib.error.URLError, ConnectionResetError, TimeoutError) as e:
-                      free_after, _ = get_ram_stats()
-                      if server_proc.poll() is not None:
-                          detail = f"macOS Jetsam killed llama-server (OOM exit code {server_proc.returncode})"
-                          status = "OOM/KILL"
-                      else:
-                          detail = f"Request timed out or swapped heavily ({type(e).__name__})"
-                          status = "SWAP/ERR"
-                      print(f"{ctx:<8} | {status:<10} | {'-':<16} | {'-':<15} | {free_after:>11.0f} MB | {detail}", flush=True)
-
-              stop_server(server_proc)
-
+      - name: 7. Upload Runner Artifacts (Compiled Binary + Specs + Results)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turboquant-f16-${{ matrix.arch_id }}
+          path: artifacts/
+          retention-days: 30
