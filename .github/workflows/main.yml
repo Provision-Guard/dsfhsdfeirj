@@ -19,13 +19,11 @@ jobs:
 
       - name: Build llama-cpp-turboquant Server with Native Metal
         run: |
-          git clone --depth 1 https://github.com
+          git clone --depth 1 https://github.com/TheTom/llama-cpp-turboquant.git
           cd llama-cpp-turboquant
-          cmake -B build -G Ninja \
-            -DGGML_METAL=ON \
-            -DGGML_METAL_EMBED_LIBRARY=ON \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target llama-server -j$(sysctl -n hw.ncpu)
+          cmake -B build -G Ninja -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target llama-server llama-bench -j$(sysctl -n hw.ncpu)
+          
 
       - name: Download Qwen3-0.6B (Unquantized F16 & 8-Bit Q8_0)
         run: |
