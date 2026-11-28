@@ -28,10 +28,9 @@ jobs:
       - name: Download Qwen3-0.6B (Unquantized F16 & 8-Bit Q8_0)
         run: |
           mkdir -p models
-          curl -L -o models/qwen3-0.6b-f16.gguf \
-            "https://huggingface.co"
-          curl -L -o models/qwen3-0.6b-q8_0.gguf \
-            "https://huggingface.co"
+          curl -L -o models/qwen3-0.6b-f16.gguf https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-f16.gguf
+          curl -L -o models/qwen3-0.6b-q8_0.gguf https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+
 
       - name: Run Reusable-Model / Cleared-KV Benchmark & Print Live Results
         run: |
